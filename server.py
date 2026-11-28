@@ -12,12 +12,52 @@ Zero external runtime dependencies.
 
 import sys
 import os
+import re
 import json
 import time
 import threading
 from pathlib import Path
 from http.server import SimpleHTTPRequestHandler, HTTPServer
 import urllib.parse
+
+_TRUSTED_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+# Payload ids are single path segments (no slashes, no traversal, no drive).
+_PAYLOAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _is_trusted_host(value) -> bool:
+    """True only for loopback Host headers (DNS-rebinding guard)."""
+    if not value:
+        return False
+    host = str(value).split("@")[-1].split(",")[0].strip()
+    if host.startswith("["):
+        return host[1:].split("]")[0].lower() in _TRUSTED_HOSTS
+    try:
+        import ipaddress as _ip
+        candidate = host.split(":")[0] if host.count(":") == 1 and "." in host else host
+        if _ip.ip_address(candidate).is_loopback:
+            return True
+    except ValueError:
+        pass
+    return host.split(":")[0].strip().lower() in _TRUSTED_HOSTS
+
+
+def _is_local_origin(origin) -> bool:
+    """Browser Origin check. No Origin header = non-browser client (allowed).
+    Otherwise only local pages may read this API (CSRF protection)."""
+    if not origin:
+        return True
+    try:
+        u = urllib.parse.urlparse(origin)
+    except ValueError:
+        return False
+    return u.scheme in ("http", "https") and (u.hostname or "") in _TRUSTED_HOSTS
+
+
+def _cors_origin(handler) -> str:
+    origin = handler.headers.get("Origin")
+    return origin if origin and _is_local_origin(origin) else "http://127.0.0.1"
 
 ROOT_DIR = Path(__file__).resolve().parent
 PUBLIC_DIR = ROOT_DIR / "public"
@@ -34,10 +74,54 @@ if MANIFEST_PATH.exists():
         print(f"[WARN] Failed to load catalog_manifest.json: {e}", file=sys.stderr)
 
 class SovereignCatalogHandler(SimpleHTTPRequestHandler):
+    server_version = "StorefrontCatalog"
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(PUBLIC_DIR), **kwargs)
 
+    def end_headers(self):
+        # Hardened on every response (API + static + errors). No
+        # X-Frame-Options on purpose: it cannot express an allowlist and
+        # SAMEORIGIN would break the first-party Studio embed on :3000; the
+        # CSP frame-ancestors allowlist below is the enforced policy.
+        # NOTE: script/style 'unsafe-inline' covers this page's own first-party
+        # app logic + init scripts (audited: no eval, no remote code, scripts
+        # same-origin). Google Fonts allowlisted for Plus Jakarta Sans / Syne.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "img-src 'self' data:; "
+            "font-src 'self' data: https://fonts.gstatic.com; "
+            "connect-src 'self' http://127.0.0.1:* http://localhost:*; "
+            "frame-ancestors 'self' http://127.0.0.1:3000 http://localhost:3000 http://127.0.0.1:* http://localhost:* https://zoth.nullai.tech; "
+            "base-uri 'self'; "
+            "object-src 'none'",
+        )
+        super().end_headers()
+
+    def list_directory(self, path):
+        # Never render directory listings: information disclosure.
+        self.send_error(404, "File not found")
+        return None
+
+    def _deny_non_loopback_host(self) -> bool:
+        if not _is_trusted_host(self.headers.get("Host", "")):
+            body = b'{"error": "Forbidden: non-loopback Host header"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
+
     def do_GET(self):
+        if self._deny_non_loopback_host():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -79,14 +163,18 @@ class SovereignCatalogHandler(SimpleHTTPRequestHandler):
                     self.send_json(200, data)
                     return
                 except Exception as e:
-                    self.send_json(500, {"error": f"Failed to read live drafts: {e}"})
+                    print(f"[WARN] Failed to read live drafts: {e}", file=sys.stderr)
+                    self.send_json(500, {"error": "Failed to read live drafts"})
                     return
             self.send_json(404, {"error": "Live drafts not yet compiled"})
             return
 
         # Specific product payload: /api/payloads/<prod_id>
         if path.startswith("/api/payloads/"):
-            raw_id = path.replace("/api/payloads/", "").strip()
+            raw_id = urllib.parse.unquote(path.replace("/api/payloads/", "", 1)).strip()
+            if not _PAYLOAD_ID_RE.match(raw_id):
+                self.send_json(404, {"error": f"Payload for '{raw_id[:64]}' not found"})
+                return
             clean_id = raw_id[:-5] if raw_id.endswith(".json") else raw_id
             clean_id = clean_id[:-9] if clean_id.endswith("_printify") else clean_id
             # Try finding the file in payloads/ or public/payloads/
@@ -108,7 +196,8 @@ class SovereignCatalogHandler(SimpleHTTPRequestHandler):
                         self.send_json(200, data)
                         return
                     except Exception as e:
-                        self.send_json(500, {"error": f"Failed to read payload: {e}"})
+                        print(f"[WARN] Failed to read payload {c}: {e}", file=sys.stderr)
+                        self.send_json(500, {"error": "Failed to read payload"})
                         return
 
             self.send_json(404, {"error": f"Payload for '{raw_id}' not found"})
@@ -122,24 +211,34 @@ class SovereignCatalogHandler(SimpleHTTPRequestHandler):
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(payload)
 
     def do_OPTIONS(self):
+        if self._deny_non_loopback_host():
+            return
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def log_message(self, format, *args):
-        # Concise logging
-        if "- -" in args[0] or "200" in args[0]:
+        # Concise logging (never crash on unexpected args).
+        try:
+            first = str(args[0]) if args else ""
+        except Exception:
+            first = ""
+        if "- -" in first or "200" in first:
             return
-        sys.stderr.write(f"[{self.log_date_time_string()}] {args[0]}\n")
+        sys.stderr.write(f"[{self.log_date_time_string()}] {first}\n")
 
 def run(host="127.0.0.1", port=8143):
     server_address = (host, port)
