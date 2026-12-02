@@ -258,7 +258,7 @@ def run(host="127.0.0.1", port=8143):
 def status_payload(port=8143):
     return {
         "service": "storefront-catalog",
-        "version": "2.5.0",
+        "version": "2.6.0",
         "status": "ready",
         "store_name": catalog_data.get("store_name", "YourDigitalSpace"),
         "default_port": port,
@@ -272,7 +272,7 @@ if __name__ == "__main__":
     import argparse
     default_port = int(os.environ.get("PORT", 8143))
     parser = argparse.ArgumentParser(description="YourDigitalSpace POD Showcase Daemon & CLI")
-    parser.add_argument("--version", action="version", version="storefront-catalog 2.5.0")
+    parser.add_argument("--version", action="version", version="storefront-catalog 2.6.0")
     parser.add_argument("--host", default="127.0.0.1", help="Host interface to bind (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=default_port, help="Port to bind (default: 8143)")
     parser.add_argument("--status", action="store_true", help="Print catalog status and exit")

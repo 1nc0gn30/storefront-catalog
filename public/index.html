@@ -1159,7 +1159,7 @@
         <div class="brand-logo-row">
           <div class="brand-logo-icon">✦</div>
           <h1>YourDigitalSpace</h1>
-          <span class="badge-tag">v2.5.0 • Day 7 Master</span>
+          <span class="badge-tag">v2.6.0 • Day 7 Master</span>
         </div>
         <div class="sub-tagline">
           NullAI Commerce Suite • Demographic Focus: 55+ Women, Grandmothers, Cottagecore, Crafters
@@ -1301,7 +1301,10 @@
         <button class="filter-tab" onclick="filterCadre('crafting')">Crafting (2)</button>
       </div>
 
-      <input type="text" id="searchInput" class="search-input" placeholder="Search products, keywords, tags..." oninput="handleSearch()">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <input type="text" id="searchInput" class="search-input" placeholder="Search products, keywords, tags..." oninput="handleSearch()" style="flex:1;min-width:200px">
+        <button type="button" class="btn-action" id="copyReplayLinkBtn" aria-label="Copy shareable replay link" style="white-space:nowrap">⧉ Copy replay link</button>
+      </div>
     </div>
 
     <!-- Product Cards Grid -->
@@ -1644,9 +1647,78 @@
       if (btn) btn.textContent = next === 'light' ? '🌙 Dark Mode' : '☀️ Light Mode';
     }
 
+    // Shareable replay links (?cat=&q=&orders=, v2.6.0). Prefill only.
+    const REPLAY_CATS = ['all', 'apparel', 'mugs', 'totes', 'wall_art', 'crafting'];
+    function replayOrders(v) {
+      const n = parseInt(v, 10);
+      if (!isFinite(n) || n < 1 || n > 50) return null;
+      return n;
+    }
+    function applyReplayFromURL() {
+      if (window.__replayConsumed) return;
+      window.__replayConsumed = true;
+      let params;
+      try { params = new URLSearchParams(window.location.search || ''); } catch (e) { return; }
+      if (!params || [...params.keys()].length === 0) return;
+      const cat = params.get('cat');
+      if (cat && REPLAY_CATS.includes(cat)) {
+        currentFilter = cat;
+        document.querySelectorAll('.filter-tab').forEach(t => t.classList.toggle('active', t.getAttribute('onclick') === "filterCadre('" + cat + "')"));
+      }
+      if (params.has('q')) {
+        const q = String(params.get('q') || '').slice(0, 80);
+        document.getElementById('searchInput').value = q;
+        currentSearch = q;
+      }
+      if (params.has('orders')) {
+        const o = replayOrders(params.get('orders'));
+        if (o !== null) document.getElementById('orderSlider').value = o;
+      }
+      renderProducts();
+      updateCalculator();
+    }
+    function buildReplayLink() {
+      const params = new URLSearchParams();
+      if (currentFilter && currentFilter !== 'all') params.set('cat', String(currentFilter).slice(0, 16));
+      if (currentSearch) params.set('q', String(currentSearch).slice(0, 80));
+      const o = document.getElementById('orderSlider').value;
+      if (o) params.set('orders', String(o).slice(0, 4));
+      return window.location.origin + window.location.pathname + '?' + params.toString();
+    }
+    function copyReplayLink(btn) {
+      const link = buildReplayLink();
+      const done = () => {
+        if (!btn) return;
+        const orig = btn.textContent;
+        btn.textContent = '✓ Replay link copied';
+        setTimeout(() => { btn.textContent = orig; }, 1600);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(link).then(done).catch(() => fallbackCopyReplayLink(link, done));
+      } else {
+        fallbackCopyReplayLink(link, done);
+      }
+    }
+    function fallbackCopyReplayLink(link, done) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = link;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'absolute';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch (e) { /* clipboard unavailable; link still built */ }
+      if (done) done();
+    }
+
     // Initial setup
+    applyReplayFromURL();
     renderProducts();
     updateCalculator();
+    document.getElementById('copyReplayLinkBtn').addEventListener('click', function () { copyReplayLink(this); });
   </script>
   
 
